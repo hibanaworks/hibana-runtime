@@ -735,10 +735,13 @@ impl Lower {
                         }
                     }))
                 };
+                // Materialize the empty owner in the pinned slot. A call
+                // returning it by value can reserve an array-sized temporary
+                // in the polling frame, even though its rows are uninitialized.
                 placements.extend(quote!(
-                    #(#attrs)* let #storage = ::core::pin::pin!(
+                    #(#attrs)* let #storage = ::core::pin::pin!(const {
                         ::hibana_runtime::__private::ArrayRows::empty()
-                    );
+                    });
                     #(#configuration)* let #rows =
                         ::hibana_runtime::__private::placed_rows::<#error, _>(#initialize);
                 ));
