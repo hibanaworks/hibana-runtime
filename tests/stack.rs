@@ -112,3 +112,49 @@ fn declaring_localsides_does_not_rebuild_every_earlier_buffer() {
         .join()
         .unwrap();
 }
+
+const ARRAY_CHILDREN: usize = 64;
+const ARRAY_CHILD_BYTES: usize = 75_712;
+
+#[hibana_runtime::scope]
+async fn array_image() -> Result<[u8; ARRAY_CHILDREN], Infallible> {
+    let values = core::array::from_fn::<_, ARRAY_CHILDREN, _>(|index| index as u8);
+    for value in values {
+        async move {
+            let bytes = [value; ARRAY_CHILD_BYTES];
+            core::hint::black_box(&bytes);
+            hibana_runtime::yield_now().await;
+            Ok(core::hint::black_box(&bytes)[ARRAY_CHILD_BYTES - 1])
+        };
+    }
+}
+
+#[inline(never)]
+fn boxed<F: Future>(create: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::into_pin(Box::write(Box::new_uninit(), create()))
+}
+
+#[test]
+fn a_fixed_array_does_not_build_a_second_future_array_on_the_polling_stack() {
+    // Isolate construction of the caller's large future from the stack used
+    // to poll it. The fixture must keep every child's buffer across Pending.
+    let mut future = std::thread::Builder::new()
+        .stack_size(8 * ARRAY_CHILDREN * ARRAY_CHILD_BYTES)
+        .spawn(|| boxed(array_image))
+        .unwrap()
+        .join()
+        .unwrap();
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(
+                future.as_mut().poll(&mut cx),
+                Poll::Ready(Ok(core::array::from_fn(|index| index as u8)))
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

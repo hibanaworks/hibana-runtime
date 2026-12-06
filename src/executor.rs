@@ -1,6 +1,7 @@
 use core::{
     future::Future,
     marker::PhantomData,
+    mem::MaybeUninit,
     pin::Pin,
     task::{Context, Poll, Waker},
 };
@@ -15,6 +16,55 @@ pub trait Localsides<E>: private::Rows<E> {}
 impl<E, T: private::Rows<E>> Localsides<E> for T {}
 
 pub use private::{Leaf, Pair};
+
+/// Owns the final slots for a fixed array of generated children.
+pub struct ArrayRows<R, const N: usize> {
+    rows: MaybeUninit<[R; N]>,
+    initialized: usize,
+}
+
+impl<R, const N: usize> ArrayRows<R, N> {
+    pub const fn empty() -> Self {
+        Self {
+            rows: MaybeUninit::uninit(),
+            initialized: 0,
+        }
+    }
+
+    pub fn initialize<T>(
+        self: Pin<&mut Self>,
+        inputs: [T; N],
+        mut make: impl FnMut(T) -> R,
+    ) -> Pin<&mut [R; N]> {
+        // SAFETY: initialization writes only empty slots and leaves the backing
+        // storage pinned for the lifetime of the returned array view.
+        let owner = unsafe { self.get_unchecked_mut() };
+        assert_eq!(owner.initialized, 0, "array children are initialized once");
+        let rows = owner.rows.as_mut_ptr();
+        for input in inputs {
+            let row = make(input);
+            // SAFETY: the input array bounds the iteration by N. This slot is
+            // uninitialized, and the prefix records only completed writes.
+            unsafe {
+                rows.cast::<R>().add(owner.initialized).write(row);
+            }
+            owner.initialized += 1;
+        }
+        // SAFETY: all N entries are initialized, and their owner never moves
+        // the array or replaces initialized entries through this view.
+        unsafe { Pin::new_unchecked(&mut *rows) }
+    }
+}
+
+impl<R, const N: usize> Drop for ArrayRows<R, N> {
+    fn drop(&mut self) {
+        let first = self.rows.as_mut_ptr().cast::<R>();
+        let initialized = core::ptr::slice_from_raw_parts_mut(first, self.initialized);
+        // SAFETY: only the initialized prefix is dropped, in its final slots.
+        // Slice drop glue also drops the remaining entries if a destructor panics.
+        unsafe { initialized.drop_in_place() }
+    }
+}
 
 pub struct PlacedRows<'a, E, T: Localsides<E>> {
     rows: Pin<&'a mut T>,

@@ -172,6 +172,27 @@ theorem balanced_storage_preserves_order (values : List Nat) :
 termination_by values.length
 decreasing_by all_goals simp_wf; omega
 
+-- The initialized length advances only after a row is written. Publishing
+-- and unwinding observe, respectively, the complete array and its written
+-- prefix, in the same order as mapping the child constructor over the inputs.
+private def placeRows (written : List Row) (remaining : List Row) : List Row :=
+  match remaining with
+  | [] => written
+  | row :: tail => placeRows (written ++ [row]) tail
+
+theorem place_rows_preserves_order (written remaining : List Row) :
+    placeRows written remaining = written ++ remaining := by
+  induction remaining generalizing written with
+  | nil => simp [placeRows]
+  | cons row tail ih => simp [placeRows, ih, List.append_assoc]
+
+theorem partial_placement_has_exactly_the_constructed_prefix
+    (rows : List Row) (initialized : Nat) :
+    placeRows [] (rows.take initialized) = rows.take initialized := by
+  simp [place_rows_preserves_order]
+
+#print axioms place_rows_preserves_order
+#print axioms partial_placement_has_exactly_the_constructed_prefix
 #print axioms next_in_bounds
 #print axioms split_ranges_match_sweep
 #print axioms last_wraps

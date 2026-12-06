@@ -716,13 +716,35 @@ impl Lower {
                 }
                 _ => unreachable!("only async and fixed-array declarations"),
             };
-            if collects {
-                let slot = outputs.next().expect("one output slot per child");
-                let future = if let Some((input, pattern, child_attrs)) = array {
-                    quote!((#input).map(|#pattern| { #(#child_attrs)* { #future } }))
+            if let Some((input, pattern, child_attrs)) = array {
+                let storage = self.name("array");
+                let rows = self.name("array_rows");
+                let configuration = self.configuration(&attrs);
+                let initialize = if collects {
+                    let slot = outputs.next().expect("one output slot per child");
+                    quote!(::hibana_runtime::__private::input_array(
+                        #storage, #input, &mut #slot,
+                        |#pattern| { #(#child_attrs)* { #future } }
+                    ))
                 } else {
-                    future
+                    quote!(#storage.initialize(#input, |#pattern| {
+                        #(#child_attrs)* {
+                            ::hibana_runtime::__private::Leaf {
+                                future: ::core::option::Option::Some(#future),
+                            }
+                        }
+                    }))
                 };
+                placements.extend(quote!(
+                    #(#attrs)* let #storage = ::core::pin::pin!(
+                        ::hibana_runtime::__private::ArrayRows::empty()
+                    );
+                    #(#configuration)* let #rows =
+                        ::hibana_runtime::__private::placed_rows::<#error, _>(#initialize);
+                ));
+                children.push(quote!({ #(#configuration)* { #rows } }));
+            } else if collects {
+                let slot = outputs.next().expect("one output slot per child");
                 if fused.is_some() {
                     children
                         .push(quote!(::hibana_runtime::__private::input_rows(#future, &mut #slot)));
@@ -739,19 +761,6 @@ impl Lower {
                     ::hibana_runtime::__private::placed_rows::<#error, _>(#pinned)
                 }}));
             } else {
-                let future = if let Some((input, pattern, child_attrs)) = array {
-                    quote!(::hibana_runtime::__private::Runtime::<#error, _>::new(
-                        (#input).map(|#pattern| {
-                            #(#child_attrs)* {
-                                ::hibana_runtime::__private::Leaf {
-                                    future: ::core::option::Option::Some(#future),
-                                }
-                            }
-                        })
-                    ))
-                } else {
-                    future
-                };
                 children.push(self.placed(&attrs, future, &mut placements));
             }
         }

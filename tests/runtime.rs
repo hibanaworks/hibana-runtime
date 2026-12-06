@@ -36,6 +36,33 @@ fn poll<F: Future>(future: Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(waker))
 }
 
+#[test]
+fn unwinding_array_initialization_drops_the_constructed_prefix_once() {
+    struct Owned<'a>(&'a Cell<usize>);
+    impl Drop for Owned<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    let drops = [const { Cell::new(0) }; 5];
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let storage = pin!(hibana_runtime::__private::ArrayRows::empty());
+        let inputs = core::array::from_fn::<_, 5, _>(|index| (index, Owned(&drops[index])));
+        let _rows = storage.initialize(inputs, |(index, value)| {
+            assert_ne!(index, 2, "failed child construction");
+            hibana_runtime::__private::Leaf {
+                future: Some(async move {
+                    let _owned = value;
+                    core::future::pending::<Result<(), Infallible>>().await
+                }),
+            }
+        });
+    }));
+    assert!(result.is_err());
+    assert_eq!(drops.map(Cell::into_inner), [1, 1, 1, 1, 1]);
+}
+
 struct YieldOnce(bool);
 
 impl Future for YieldOnce {

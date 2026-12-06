@@ -1,6 +1,6 @@
-use core::future::Future;
+use core::{future::Future, pin::Pin};
 
-use crate::executor::Leaf;
+use crate::executor::{ArrayRows, Leaf};
 
 pub struct StoreResult<'a, F, V> {
     pub(crate) future: F,
@@ -75,8 +75,7 @@ impl<S: Values, const N: usize> Values for [S; N] {
     }
 }
 
-/// Shape is inferred: a single future uses (), an absent child uses [(); 0],
-/// and a fixed array recursively uses [Shape; N].
+/// Shape is inferred: a future uses (), and an absent child uses [(); 0].
 pub trait Inputs<'a, Shape>: Sized {
     type Slots: Values + 'a;
     type Rows;
@@ -108,25 +107,27 @@ where
     }
 }
 
-impl<'a, I, Shape, const N: usize> Inputs<'a, [Shape; N]> for [I; N]
-where
-    I: Inputs<'a, Shape>,
-{
-    type Slots = [I::Slots; N];
-    type Rows = [I::Rows; N];
-
-    fn rows(self, slots: &'a mut Self::Slots) -> Self::Rows {
-        let mut outputs = slots.iter_mut();
-        self.map(|input| input.rows(outputs.next().expect("one output slot per input")))
-    }
-}
-
 pub fn empty_values<S: Values>() -> S {
     S::empty()
 }
 
 pub fn input_rows<'a, I: Inputs<'a, Shape>, Shape>(input: I, slots: &'a mut I::Slots) -> I::Rows {
     input.rows(slots)
+}
+
+pub fn input_array<'rows, 'slots, T, I, Shape, const N: usize>(
+    rows: Pin<&'rows mut ArrayRows<I::Rows, N>>,
+    inputs: [T; N],
+    slots: &'slots mut [I::Slots; N],
+    mut make: impl FnMut(T) -> I,
+) -> Pin<&'rows mut [I::Rows; N]>
+where
+    I: Inputs<'slots, Shape>,
+{
+    let mut outputs = slots.iter_mut();
+    rows.initialize(inputs, |input| {
+        make(input).rows(outputs.next().expect("one output slot per input"))
+    })
 }
 
 pub fn take_values<S: Values>(slots: S) -> S::Value {

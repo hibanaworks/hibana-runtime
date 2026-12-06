@@ -191,8 +191,8 @@ impl<L: core::future::Future, R: core::future::Future<Output = L::Output>> core:
 #[doc(hidden)]
 pub mod __private {
     pub use crate::executor::placed_rows;
-    pub use crate::executor::{Leaf, Pair, Runtime};
-    pub use crate::inputs::{empty_values, input_rows, take_values};
+    pub use crate::executor::{ArrayRows, Leaf, Pair, Runtime};
+    pub use crate::inputs::{empty_values, input_array, input_rows, take_values};
 
     /// Borrow a future's final inline slot, dropping it in place on completion
     /// or cancellation. Storage construction moves only this reference.
