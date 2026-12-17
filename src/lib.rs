@@ -194,6 +194,92 @@ pub mod __private {
     pub use crate::executor::{ArrayRows, Leaf, Pair, Runtime};
     pub use crate::inputs::{empty_values, input_array, input_rows, take_values};
 
+    /// Final backing for a named future. Only its pinned owner may read or
+    /// destroy the initialized frame. This backing deliberately has no Drop
+    /// glue for F, so consuming the owner ends F's captured borrow lifetime.
+    pub struct StoredFuture<F> {
+        future: core::mem::MaybeUninit<F>,
+        initialized: bool,
+        completed: bool,
+    }
+
+    /// Construct an unpolled frame; no address has been made observable yet.
+    pub fn stored<F: core::future::Future>(future: F) -> StoredFuture<F> {
+        StoredFuture {
+            future: core::mem::MaybeUninit::new(future),
+            initialized: true,
+            completed: false,
+        }
+    }
+
+    pub struct Retained<'a, F> {
+        slot: core::pin::Pin<&'a mut StoredFuture<F>>,
+    }
+
+    impl<F> Retained<'_, F> {
+        /// Consume this exact owner at the source's explicit release cut.
+        /// The receiver's trusted Drop runs before this method returns.
+        pub fn __release_at_cut(self) {}
+    }
+
+    impl<F: core::future::Future> core::future::Future for Retained<'_, F> {
+        type Output = F::Output;
+
+        fn poll(
+            self: core::pin::Pin<&mut Self>,
+            cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<Self::Output> {
+            // SAFETY: the constructor's contract keeps this backing fixed
+            // until owner destruction. Neither field projection nor polling
+            // moves F, and this owner holds its sole active mutable borrow.
+            let slot = unsafe { self.get_mut().slot.as_mut().get_unchecked_mut() };
+            if slot.completed || !slot.initialized {
+                return core::task::Poll::Pending;
+            }
+            // SAFETY: initialized is set only by stored(F), cleared before
+            // its unique drop, and cannot be changed by user code. The frame
+            // remains in its final pinned backing for this entire poll.
+            let result =
+                unsafe { core::pin::Pin::new_unchecked(&mut *slot.future.as_mut_ptr()).poll(cx) };
+            if result.is_ready() {
+                slot.completed = true;
+            }
+            result
+        }
+    }
+
+    impl<F> Drop for Retained<'_, F> {
+        fn drop(&mut self) {
+            // SAFETY: Drop has exclusive access to the owner and its backing.
+            // Clearing the flag before user Drop prevents a second destruction
+            // even if F::drop unwinds. This never moves the pinned frame.
+            let slot = unsafe { self.slot.as_mut().get_unchecked_mut() };
+            if slot.initialized {
+                slot.initialized = false;
+                slot.completed = true;
+                // SAFETY: the old true flag proves exactly one live F exists.
+                // No automatic F destructor runs when this backing later ends.
+                unsafe { core::ptr::drop_in_place(slot.future.as_mut_ptr()) };
+            }
+        }
+    }
+
+    /// Borrow a final named-future frame without adding another stored future.
+    ///
+    /// # Safety
+    /// Once this owner may have polled F, its Drop must run before the backing
+    /// is reclaimed or moved. Forgetting/moving the owner out of that lifetime
+    /// is forbidden unless the backing is permanently leaked as well. The
+    /// scope macro emits this only for a closed set of borrowed-await and
+    /// owner-drop uses; opaque macros, attributes and owned moves are refused.
+    /// This is unsafe even though the argument is pinned: the no-Drop backing
+    /// alone cannot enforce F's pin-drop guarantee after a forgotten owner.
+    pub unsafe fn retained<'a, F: core::future::Future>(
+        slot: core::pin::Pin<&'a mut StoredFuture<F>>,
+    ) -> Retained<'a, F> {
+        Retained { slot }
+    }
+
     /// Borrow a future's final inline slot, dropping it in place on completion
     /// or cancellation. Storage construction moves only this reference.
     pub fn placed<F: core::future::Future>(

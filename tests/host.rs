@@ -271,6 +271,84 @@ fn closed_peer_returns_broken_pipe_and_duplicate_handles_keep_their_own_lifetime
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn pipe_write_preserves_preexisting_sigpipe_and_the_original_thread_mask() {
+    const CHILD: &str = "HIBANA_HOST_PENDING_SIGPIPE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pipe_write_preserves_preexisting_sigpipe_and_the_original_thread_mask",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "pending-signal child failed: {status}");
+        return;
+    }
+    // SAFETY: only this isolated child changes its signal disposition. These
+    // initialized sets are complete libc outputs; all signal numbers are valid.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        let mut mask: libc::sigset_t = core::mem::zeroed();
+        let mut previous: libc::sigset_t = core::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGPIPE);
+        libc::sigaddset(&mut mask, libc::SIGUSR1);
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut previous),
+            0
+        );
+        assert_eq!(libc::raise(libc::SIGPIPE), 0);
+        let mut expected: libc::sigset_t = core::mem::zeroed();
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_SETMASK, core::ptr::null(), &mut expected),
+            0
+        );
+        #[hibana_runtime::main]
+        async fn write_broken(mut writer: Io) -> io::Result<()> {
+            assert_eq!(
+                writer.write(&[1]).await.unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            Ok(())
+        }
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        write_broken(Io::new(writer.into()).unwrap()).unwrap();
+        let mut actual: libc::sigset_t = core::mem::zeroed();
+        let mut pending: libc::sigset_t = core::mem::zeroed();
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_SETMASK, core::ptr::null(), &mut actual),
+            0
+        );
+        for signal in 1..=64 {
+            assert_eq!(
+                libc::sigismember(&actual, signal),
+                libc::sigismember(&expected, signal)
+            );
+        }
+        assert_eq!(libc::sigpending(&mut pending), 0);
+        assert_eq!(libc::sigismember(&pending, libc::SIGPIPE), 1);
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGPIPE);
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        assert_eq!(
+            libc::sigtimedwait(&mask, core::ptr::null_mut(), &zero),
+            libc::SIGPIPE
+        );
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_SETMASK, &previous, core::ptr::null_mut()),
+            0
+        );
+    }
+}
+
 #[hibana_runtime::main]
 #[test]
 async fn external_notifications_wake_pending_reads_and_close_after_the_last_producer()

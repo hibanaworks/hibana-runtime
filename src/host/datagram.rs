@@ -1,4 +1,4 @@
-use super::{EVFILT_READ, EVFILT_WRITE, descriptor::wait};
+use super::descriptor::wait;
 use core::{future::poll_fn, task::Poll};
 use std::{
     io,
@@ -39,7 +39,7 @@ impl Datagram {
                     Ok(count) => return Poll::Ready(Ok(count)),
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        return wait(self.0.as_fd(), cx, &mut interest, EVFILT_WRITE);
+                        return wait(self.0.as_fd(), cx, &mut interest, true);
                     }
                     Err(error) => return Poll::Ready(Err(error)),
                 }
@@ -58,7 +58,7 @@ impl Datagram {
                     Ok(received) => return Poll::Ready(Ok(received)),
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        return wait(self.0.as_fd(), cx, &mut interest, EVFILT_READ);
+                        return wait(self.0.as_fd(), cx, &mut interest, false);
                     }
                     Err(error) => return Poll::Ready(Err(error)),
                 }

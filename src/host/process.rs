@@ -1,12 +1,9 @@
-use super::{EV_ADD, EV_ONESHOT, Event, Events, Interest, Io};
-use core::{future::poll_fn, ptr, task::Poll};
+use super::{Events, Interest, Io};
+use core::{future::poll_fn, task::Poll};
 use std::{
     io,
     process::{Child, Command, ExitStatus},
 };
-
-const EVFILT_PROC: i16 = -5;
-const NOTE_EXIT: u32 = 0x8000_0000;
 
 /// An owned host child process. Dropping it terminates and reaps it.
 ///
@@ -58,19 +55,8 @@ impl Process {
             if let Some(status) = self.child.try_wait()? {
                 return Poll::Ready(Ok(status));
             }
-            let registration = Events::current(cx).and_then(|queue| {
-                Interest::new(
-                    queue,
-                    Event {
-                        ident: self.child.id() as usize,
-                        filter: EVFILT_PROC,
-                        flags: EV_ADD | EV_ONESHOT,
-                        fflags: NOTE_EXIT,
-                        data: 0,
-                        udata: ptr::null_mut(),
-                    },
-                )
-            });
+            let registration =
+                Events::current(cx).and_then(|queue| Interest::process(queue, self.child.id()));
             // Exit can race registration. Reap a completed child even when
             // registration reports that its process no longer exists.
             if let Some(status) = self.child.try_wait()? {
@@ -85,8 +71,8 @@ impl Process {
                     Poll::Pending
                 }
                 Err(error) if error.raw_os_error() == Some(3) => {
-                    // Darwin can stop accepting EVFILT_PROC during exit before
-                    // waitpid can reap the child. No future event can then be
+                    // Exit can remove a process from the OS registration
+                    // namespace before waitpid can reap it. No event can be
                     // registered; poll again to collect its actual exit status.
                     cx.waker().wake_by_ref();
                     Poll::Pending

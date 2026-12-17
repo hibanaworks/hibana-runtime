@@ -3,6 +3,7 @@ use proc_macro2::{Span, TokenStream as Tokens};
 use quote::{format_ident, quote};
 use syn::{
     Attribute, Block, Expr, FnArg, ItemFn, Meta, Pat, ReturnType, Stmt, Token, Type,
+    ext::IdentExt,
     parse::Parser,
     parse_macro_input, parse_quote,
     punctuated::Punctuated,
@@ -238,6 +239,173 @@ fn async_body(expression: &Expr) -> Option<&syn::ExprAsync> {
     }
 }
 
+// A named future may need stable storage while ordinary mutable-borrow awaits
+// are cancelled and retried. Only those uses and an unambiguous explicit drop
+// are eligible. Owned moves, forget, opaque macros and moving captures keep
+// their ordinary Rust form; hiding an owner behind a borrowing facade there
+// would change destruction or leak behavior.
+struct BorrowedFutureUses<'a> {
+    name: &'a syn::Ident,
+    allowed: bool,
+    borrowed: bool,
+    async_depth: usize,
+}
+
+fn without_group(expression: &Expr) -> &Expr {
+    match expression {
+        Expr::Paren(paren) if paren.attrs.is_empty() => without_group(&paren.expr),
+        Expr::Group(group) if group.attrs.is_empty() => without_group(&group.expr),
+        _ => expression,
+    }
+}
+
+fn exact_name(expression: &Expr, name: &syn::Ident) -> bool {
+    matches!(without_group(expression), Expr::Path(path)
+        if path.attrs.is_empty() && path.qself.is_none()
+            && path.path.get_ident().is_some_and(|ident| ident.unraw() == name.unraw()))
+}
+
+fn canonical_drop(expression: &Expr, name: &syn::Ident) -> bool {
+    let Expr::Call(call) = expression else {
+        return false;
+    };
+    let Expr::Path(path) = call.func.as_ref() else {
+        return false;
+    };
+    call.attrs.is_empty()
+        && path.attrs.is_empty()
+        && path.qself.is_none()
+        && path.path.leading_colon.is_some()
+        && path
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .eq(["core", "mem", "drop"])
+        && path
+            .path
+            .segments
+            .iter()
+            .all(|segment| matches!(segment.arguments, syn::PathArguments::None))
+        && call.args.len() == 1
+        && exact_name(&call.args[0], name)
+}
+
+struct RetainedReleases<'a> {
+    name: &'a syn::Ident,
+}
+
+impl VisitMut for RetainedReleases<'_> {
+    fn visit_expr_mut(&mut self, expression: &mut Expr) {
+        if canonical_drop(expression, self.name) {
+            // This spelling is recognized release syntax, not a promise about
+            // the caller's resolution of the identifier `core`. The inherent
+            // method belongs to the exact generated owner and always consumes it.
+            let name = self.name;
+            *expression = parse_quote!(#name.__release_at_cut());
+        } else {
+            visit_mut::visit_expr_mut(self, expression);
+        }
+    }
+}
+
+impl BorrowedFutureUses<'_> {
+    fn mentions(&self, tokens: Tokens) -> bool {
+        mentions(tokens, &[self.name.unraw().to_string()])
+    }
+}
+
+impl VisitMut for BorrowedFutureUses<'_> {
+    fn visit_expr_mut(&mut self, expression: &mut Expr) {
+        if matches!(expression, Expr::Verbatim(_)) {
+            self.allowed = false;
+            return;
+        }
+        if let Expr::Await(awaited) = expression
+            && awaited.attrs.is_empty()
+            && let Expr::Reference(reference) = without_group(&awaited.base)
+            && reference.attrs.is_empty()
+            && reference.mutability.is_some()
+            && exact_name(&reference.expr, self.name)
+        {
+            self.borrowed = true;
+            return;
+        }
+        if self.async_depth == 0 && canonical_drop(expression, self.name) {
+            return;
+        }
+        if exact_name(expression, self.name) {
+            self.allowed = false;
+            return;
+        }
+        visit_mut::visit_expr_mut(self, expression);
+    }
+
+    fn visit_expr_async_mut(&mut self, expression: &mut syn::ExprAsync) {
+        if expression.capture.is_some() && self.mentions(quote!(#expression)) {
+            self.allowed = false;
+            return;
+        }
+        // Even `async { drop(owner) }` implicitly captures the owner by value.
+        // Only borrow-await is admissible across this lexical async boundary.
+        self.async_depth += 1;
+        visit_mut::visit_expr_async_mut(self, expression);
+        self.async_depth -= 1;
+    }
+
+    fn visit_expr_closure_mut(&mut self, expression: &mut syn::ExprClosure) {
+        if self.mentions(quote!(#expression)) {
+            self.allowed = false;
+        } else {
+            visit_mut::visit_expr_closure_mut(self, expression);
+        }
+    }
+
+    fn visit_macro_mut(&mut self, expression: &mut syn::Macro) {
+        // A procedural expansion may reference or shadow the local without
+        // spelling its name in these input tokens. Never guess its expansion.
+        let _ = expression;
+        self.allowed = false;
+    }
+
+    fn visit_attribute_mut(&mut self, _: &mut Attribute) {
+        // Attribute expansion is opaque for the same reason. The unchanged
+        // Rust input remains available when no closed use set can be proved.
+        self.allowed = false;
+    }
+
+    fn visit_token_stream_mut(&mut self, _: &mut Tokens) {
+        // This also covers Verbatim foreign/impl/trait items and type bounds
+        // whose syntax the current syn version does not interpret.
+        self.allowed = false;
+    }
+
+    fn visit_pat_mut(&mut self, pattern: &mut Pat) {
+        // Refuse shadowing rather than guessing which later uses it binds.
+        if matches!(pattern, Pat::Verbatim(_)) || self.mentions(quote!(#pattern)) {
+            self.allowed = false;
+        } else {
+            visit_mut::visit_pat_mut(self, pattern);
+        }
+    }
+
+    fn visit_item_mut(&mut self, item: &mut syn::Item) {
+        if matches!(item, syn::Item::Verbatim(_)) || self.mentions(quote!(#item)) {
+            self.allowed = false;
+        } else {
+            visit_mut::visit_item_mut(self, item);
+        }
+    }
+
+    fn visit_type_mut(&mut self, ty: &mut Type) {
+        if matches!(ty, Type::Verbatim(_)) {
+            self.allowed = false;
+        } else {
+            visit_mut::visit_type_mut(self, ty);
+        }
+    }
+}
+
 fn binding_names(pattern: &Pat) -> Option<Vec<String>> {
     match pattern {
         Pat::Ident(binding) if binding.by_ref.is_none() && binding.subpat.is_none() => {
@@ -263,7 +431,9 @@ fn binding_names(pattern: &Pat) -> Option<Vec<String>> {
 
 fn mentions(tokens: Tokens, names: &[String]) -> bool {
     tokens.into_iter().any(|token| match token {
-        proc_macro2::TokenTree::Ident(name) => names.iter().any(|input| name == input),
+        proc_macro2::TokenTree::Ident(name) => names
+            .iter()
+            .any(|input| name.unraw() == input.strip_prefix("r#").unwrap_or(input)),
         proc_macro2::TokenTree::Group(group) => mentions(group.stream(), names),
         _ => false,
     })
@@ -422,6 +592,70 @@ impl VisitMut for ImmediateBody<'_> {
 }
 
 impl Lower {
+    fn retain_borrowed_futures(&mut self, block: &mut Block) {
+        let mut index = 0;
+        while index < block.stmts.len() {
+            let candidate = match &block.stmts[index] {
+                Stmt::Local(local) if local.attrs.is_empty() => match (&local.pat, &local.init) {
+                    (Pat::Ident(binding), Some(initializer))
+                        if binding.attrs.is_empty()
+                            && binding.by_ref.is_none()
+                            && binding.mutability.is_some()
+                            && binding.subpat.is_none()
+                            && initializer.diverge.is_none()
+                            && async_body(&initializer.expr)
+                                .is_some_and(|body| body.attrs.is_empty()) =>
+                    {
+                        Some((binding.ident.clone(), initializer.expr.clone()))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((name, mut future)) = candidate {
+                let mut uses = BorrowedFutureUses {
+                    name: &name,
+                    allowed: true,
+                    borrowed: false,
+                    async_depth: 0,
+                };
+                for statement in &block.stmts[index + 1..] {
+                    uses.visit_stmt_mut(&mut statement.clone());
+                }
+                if uses.allowed && uses.borrowed {
+                    for statement in &mut block.stmts[index + 1..] {
+                        RetainedReleases { name: &name }.visit_stmt_mut(statement);
+                    }
+                    // pin!'s token body is opaque to the later AST traversal.
+                    // Lower this original async initializer exactly once now,
+                    // before putting it in that final backing initializer.
+                    self.visit_expr_mut(&mut future);
+                    let storage = self.name("named_future");
+                    block.stmts.splice(
+                        index..=index,
+                        [
+                            parse_quote!(let #storage = ::core::pin::pin!(
+                            ::hibana_runtime::__private::stored(#future)
+                        );),
+                            // The closed use analysis above excludes forgetting,
+                            // escaping or moving this owner. Its Drop therefore
+                            // precedes reclamation of the earlier pinned backing,
+                            // including early return, cancellation and unwinding.
+                            parse_quote!(
+                                #[allow(unsafe_code)]
+                                let mut #name = unsafe {
+                                    ::hibana_runtime::__private::retained(#storage)
+                                };
+                            ),
+                        ],
+                    );
+                    index += 1;
+                }
+            }
+            index += 1;
+        }
+    }
+
     fn configuration(&mut self, attributes: &[Attribute]) -> Vec<Attribute> {
         attributes
             .iter()
@@ -497,6 +731,7 @@ impl Lower {
     }
 
     fn body(&mut self, block: &mut Block) {
+        self.retain_borrowed_futures(block);
         let collects = block.stmts.last().is_some_and(declaration);
         for statement in &mut block.stmts {
             if array_child(statement).is_some() {
@@ -868,6 +1103,108 @@ impl VisitMut for Lower {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn retained(block: &mut Block) {
+        Lower {
+            error: quote!(()),
+            diagnostics: Tokens::new(),
+            next: 0,
+        }
+        .retain_borrowed_futures(block);
+    }
+
+    #[test]
+    fn named_future_borrow_await_gets_one_final_slot() {
+        let mut block: Block = parse_quote!({
+            let mut work = async { input.await };
+            let actual = (&mut work).await?;
+            ::core::mem::drop(work);
+            Ok(actual)
+        });
+        retained(&mut block);
+        let text = quote!(#block).to_string();
+        assert_eq!(text.matches("__private :: retained").count(), 1);
+        assert_eq!(text.matches("pin !").count(), 1);
+        assert!(text.contains("work . __release_at_cut ()"));
+        assert!(!text.contains("core :: mem :: drop (work)"));
+    }
+
+    #[test]
+    fn unsupported_named_owner_uses_keep_the_original_ast() {
+        let cases: Vec<Block> = vec![
+            parse_quote!({
+                let mut f = async { input.await };
+                (&mut f).await;
+                ::core::mem::forget(f);
+            }),
+            parse_quote!({
+                let mut r#f = async { input.await };
+                (&mut r#f).await;
+                ::core::mem::forget(f);
+            }),
+            parse_quote!({
+                let mut f = async { input.await };
+                (&mut f).await;
+                ::core::mem::forget(r#f);
+            }),
+            parse_quote!({
+                let mut f = async { input.await };
+                (&mut f).await;
+                let child = async {
+                    ::core::mem::drop(f);
+                };
+                ::core::mem::forget(child);
+            }),
+            parse_quote!({
+                let mut f = async { input.await };
+                (&mut f).await;
+                consume(f);
+            }),
+            parse_quote!({
+                let mut f = async { input.await };
+                (&mut f).await;
+                drop(f);
+            }),
+            parse_quote!({
+                let mut f = async { input.await };
+                (&mut f).await;
+                opaque!(f);
+            }),
+            parse_quote!({
+                let mut f = async { input.await };
+                (&mut f).await;
+                opaque!();
+            }),
+            parse_quote!({
+                let mut f = async { input.await };
+                async move { (&mut f).await };
+            }),
+            parse_quote!({
+                let mut f = async { input.await };
+                (&mut f).await;
+                let f = 7;
+            }),
+            parse_quote!({
+                let mut f = async { input.await };
+                (&mut f).await;
+                let closure = || &mut f;
+            }),
+            parse_quote!({
+                let mut f = async { input.await };
+                (&mut f).await;
+                return f;
+            }),
+            parse_quote!({
+                let mut f = async { input.await };
+                f.await;
+            }),
+        ];
+        for mut block in cases {
+            let original = quote!(#block).to_string();
+            retained(&mut block);
+            assert_eq!(quote!(#block).to_string(), original);
+        }
+    }
 
     #[test]
     fn fixed_array_scopes_parse_after_lowering() {

@@ -3,12 +3,17 @@
 Write localsides with direct Endpoint operations and application effects.
 Hibana supplies protocol order; the runtime drives the declared async bodies. No task builder, task spawning, `join!`,
 `select!`, completion handles, or user pinning.
-Rust 2024, unconditional `no_std`, no runtime allocation, caller-owned storage.
+Rust 2024, unconditional `no_std`, allocation-free execution core, caller-owned storage.
 
 The execution core has no runtime dependencies. The `host` feature supplies a
-macOS event queue using the operating system directly. It adds no async framework,
-allocator, shared resource owner or protocol cursor. The host module provides
+macOS kqueue or 64-bit Linux epoll event queue through operating-system bindings, with
+no async framework or application protocol cursor. The host module provides
 owned nonblocking descriptors, child processes, timers and deadlines for external I/O.
+Wakers and pending interests retain the OS queue through owned descriptor
+duplicates, without a Rust heap allocation or any scoped future address.
+On 64-bit Linux, a Waker carries the two descriptor numbers as integer data
+that is never dereferenced. Process waiting requires kernel 5.3 or later for
+pidfd notifications. Caller-owned future storage is unchanged.
 
 ```rust
 #[hibana_runtime::main]
@@ -50,7 +55,7 @@ Each I/O participant owns its descriptor and buffers. With the host entry point,
 pending reads, writes and timers wake the same scoped execution:
 
 ```rust
-# #[cfg(all(feature = "host", target_os = "macos"))]
+# #[cfg(all(feature = "host", any(target_os = "macos", target_os = "linux")))]
 # fn example(reader: std::os::fd::OwnedFd, writer: std::os::fd::OwnedFd) -> std::io::Result<()> {
 use hibana_runtime::host::{Io, deadline, sleep};
 use std::{io, time::Duration};
@@ -81,9 +86,19 @@ Duplicate an OS descriptor with `Io::try_clone` when separate owners need its
 read and write directions. Dropping a pending operation removes its event
 registration. Cancelling a write preserves bytes already written. Timers count
 from construction. Host operations that need to wait require the host entry
-point; another driver returns an error. Rust heap allocation is unnecessary for
-these operations, although each retained Waker and wait registration owns an OS
-descriptor. Application buffers and decoding remain with their I/O owner.
+point; another driver returns an error. Queue creation and these operations
+allocate no Rust heap storage. A pending interest owns its OS registration; Linux
+duplicates the waited descriptor so cancellation cannot remove another interest
+on the same file description. Application buffers and decoding remain with their I/O owner.
+
+Pipe writes return `BrokenPipe` even with a default SIGPIPE disposition. On
+Linux the synchronous write temporarily blocks SIGPIPE on its calling thread,
+preserves an already pending signal, consumes a new EPIPE signal and restores
+the original mask. It does not change the process-wide signal handler.
+`proofs/HostReadiness.lean` checks the registration, wake/repoll, cancellation
+and signal-policy model. OS ABI behavior and Rust-to-model correspondence remain
+trust boundaries exercised by the host tests, rather than claimed as a full
+formal verification of syscalls.
 
 `host::Datagram` owns a nonblocking Unix datagram socket. Its `send_to` and
 `recv_from` preserve message boundaries and the OS sender address. Each pending

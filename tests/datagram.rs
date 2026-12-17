@@ -1,4 +1,4 @@
-#![cfg(all(feature = "host", target_os = "macos"))]
+#![cfg(all(feature = "host", any(target_os = "macos", target_os = "linux")))]
 
 use hibana_runtime::host::{Datagram, deadline, sleep};
 use std::{

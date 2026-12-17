@@ -22,9 +22,20 @@ fn sources() -> Result<String> {
         .collect();
     let core = capture(
         "git",
-        &["-C", "../hibana", "ls-files", "--cached", "--others", "--exclude-standard"],
+        &[
+            "-C",
+            "../hibana",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
     )?;
-    names.extend(core.lines().map(|name| format!("../hibana/{name}")).filter(|name| Path::new(name).is_file()));
+    names.extend(
+        core.lines()
+            .map(|name| format!("../hibana/{name}"))
+            .filter(|name| Path::new(name).is_file()),
+    );
     names.sort_unstable();
     names.dedup();
     let names: Vec<_> = names.iter().map(String::as_str).collect();
@@ -63,14 +74,20 @@ fn main() -> Result<()> {
         capture("git", &["-C", "../hibana", "rev-parse", "HEAD"])?
     );
     fs::write("validation/versions.txt", versions)?;
-    fs::write("validation/runtime-dirty.patch", capture("git", &["diff", "HEAD", "--binary"])?)?;
-    fs::write("validation/core-dirty.patch", capture("git", &["-C", "../hibana", "diff", "HEAD", "--binary"])?)?;
+    fs::write(
+        "validation/runtime-dirty.patch",
+        capture("git", &["diff", "HEAD", "--binary"])?,
+    )?;
+    fs::write(
+        "validation/core-dirty.patch",
+        capture("git", &["-C", "../hibana", "diff", "HEAD", "--binary"])?,
+    )?;
     check(
         "format",
         "cargo",
         &["+stable", "fmt", "--all", "--", "--check"],
     )?;
-    let features = if cfg!(target_os = "macos") {
+    let features = if cfg!(any(target_os = "macos", target_os = "linux")) {
         "host"
     } else {
         ""
@@ -180,6 +197,11 @@ fn main() -> Result<()> {
         "lean",
         &["+leanprover/lean4:v4.34.1", "proofs/Scheduler.lean"],
     )?;
+    check(
+        "lean-host-readiness",
+        "lean",
+        &["+leanprover/lean4:v4.34.1", "proofs/HostReadiness.lean"],
+    )?;
     let z3 = check("z3", "z3", &["proofs/scheduler.smt2"])?;
     let answers: Vec<_> = z3
         .lines()
@@ -209,6 +231,10 @@ fn main() -> Result<()> {
             "no_alloc",
             "--test",
             "placement",
+            "--test",
+            "retained",
+            "--test",
+            "retained_alias",
             "--locked",
             "-j",
             "1",

@@ -1,37 +1,17 @@
-use super::{EV_ADD, EV_ONESHOT, EVFILT_READ, EVFILT_WRITE, Event, Events, Interest};
+use super::{Events, Interest};
 use core::{
-    ffi::{c_int, c_void},
+    ffi::c_int,
     future::poll_fn,
-    ptr,
     task::{Context, Poll},
+};
+use libc::{
+    ENOTSOCK, F_GETFL, F_SETFL, MSG_NOSIGNAL, O_NONBLOCK, SO_TYPE, SOL_SOCKET, fcntl, getsockopt,
+    read, send,
 };
 use std::{
     io,
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
 };
-
-const F_GETFL: c_int = 3;
-const F_SETFL: c_int = 4;
-const F_SETNOSIGPIPE: c_int = 73;
-const O_NONBLOCK: c_int = 0x4;
-const SOL_SOCKET: c_int = 0xffff;
-const SO_TYPE: c_int = 0x1008;
-const MSG_NOSIGNAL: c_int = 0x80000;
-const ENOTSOCK: c_int = 38;
-
-unsafe extern "C" {
-    fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
-    fn read(fd: c_int, buffer: *mut c_void, length: usize) -> isize;
-    fn write(fd: c_int, buffer: *const c_void, length: usize) -> isize;
-    fn send(fd: c_int, buffer: *const c_void, length: usize, flags: c_int) -> isize;
-    fn getsockopt(
-        fd: c_int,
-        level: c_int,
-        option: c_int,
-        value: *mut c_void,
-        length: *mut u32,
-    ) -> c_int;
-}
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -157,20 +137,21 @@ impl Io {
                 return Err(error);
             }
         }
-        if matches!(kind, Kind::Socket) {
-            return Ok(Self { fd, kind });
-        }
-        loop {
-            // SAFETY: this Darwin command takes an int. Suppressing SIGPIPE
-            // for this open file turns a closed peer into an ordinary error.
-            if unsafe { fcntl(fd.as_raw_fd(), F_SETNOSIGPIPE, 1) } == 0 {
-                return Ok(Self { fd, kind });
+        #[cfg(target_os = "macos")]
+        if matches!(kind, Kind::File) {
+            loop {
+                // SAFETY: Darwin F_SETNOSIGPIPE takes one int, suppressing
+                // SIGPIPE on this open file without changing dispositions.
+                if unsafe { fcntl(fd.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) } == 0 {
+                    break;
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
             }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
         }
+        Ok(Self { fd, kind })
     }
 
     /// Duplicate this OS descriptor without sharing Rust mutable storage.
@@ -203,7 +184,7 @@ impl Io {
                 match error.kind() {
                     io::ErrorKind::Interrupted => continue,
                     io::ErrorKind::WouldBlock => {
-                        return self.wait(cx, &mut interest, EVFILT_READ);
+                        return self.wait(cx, &mut interest, false);
                     }
                     _ => return Poll::Ready(Err(error)),
                 }
@@ -225,7 +206,7 @@ impl Io {
         let mut interest = None;
         poll_fn(|cx| match self.try_write(buffer) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                self.wait(cx, &mut interest, EVFILT_WRITE)
+                self.wait(cx, &mut interest, true)
             }
             result => Poll::Ready(result),
         })
@@ -234,25 +215,29 @@ impl Io {
 
     fn try_write(&self, buffer: &[u8]) -> io::Result<usize> {
         loop {
-            // SAFETY: the descriptor and readable slice remain live for this
-            // call. Neither syscall retains the buffer pointer.
-            let count = unsafe {
-                match self.kind {
-                    Kind::Socket => send(
-                        self.fd.as_raw_fd(),
-                        buffer.as_ptr().cast(),
-                        buffer.len(),
-                        MSG_NOSIGNAL,
-                    ),
-                    Kind::File => write(self.fd.as_raw_fd(), buffer.as_ptr().cast(), buffer.len()),
+            let result = match self.kind {
+                Kind::Socket => {
+                    // SAFETY: the live socket and initialized slice are
+                    // borrowed for the call; NOSIGNAL avoids process signals.
+                    let count = unsafe {
+                        send(
+                            self.fd.as_raw_fd(),
+                            buffer.as_ptr().cast(),
+                            buffer.len(),
+                            MSG_NOSIGNAL,
+                        )
+                    };
+                    if count < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(count as usize)
+                    }
                 }
+                Kind::File => super::platform::write_file(self.fd.as_fd(), buffer),
             };
-            if count >= 0 {
-                return Ok(count as usize);
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result,
             }
         }
     }
@@ -272,7 +257,7 @@ impl Io {
                     Ok(0) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                     Ok(count) => written += count,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        return self.wait(cx, &mut interest, EVFILT_WRITE);
+                        return self.wait(cx, &mut interest, true);
                     }
                     Err(error) => return Poll::Ready(Err(error)),
                 }
@@ -285,9 +270,9 @@ impl Io {
         &self,
         cx: &Context<'_>,
         interest: &mut Option<Interest>,
-        filter: i16,
+        writing: bool,
     ) -> Poll<io::Result<T>> {
-        wait(self.fd.as_fd(), cx, interest, filter)
+        wait(self.fd.as_fd(), cx, interest, writing)
     }
 }
 
@@ -295,24 +280,12 @@ pub(super) fn wait<T>(
     fd: BorrowedFd<'_>,
     cx: &Context<'_>,
     interest: &mut Option<Interest>,
-    filter: i16,
+    writing: bool,
 ) -> Poll<io::Result<T>> {
     // Rebind on each pending poll: the future may have moved to a different
     // driver, and a one-shot event may already have been consumed.
     *interest = None;
-    let result = Events::current(cx).and_then(|queue| {
-        Interest::new(
-            queue,
-            Event {
-                ident: fd.as_raw_fd() as usize,
-                filter,
-                flags: EV_ADD | EV_ONESHOT,
-                fflags: 0,
-                data: 0,
-                udata: ptr::null_mut(),
-            },
-        )
-    });
+    let result = Events::current(cx).and_then(|queue| Interest::io(queue, fd, writing));
     match result {
         Ok(registration) => {
             *interest = Some(registration);

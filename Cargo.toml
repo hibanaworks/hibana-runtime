@@ -17,7 +17,10 @@ hibana-runtime-macros = { path = "macros", version = "0.1.0" }
 
 [features]
 default = []
-host = []
+host = ["dep:libc"]
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 hibana = { path = "../hibana" }

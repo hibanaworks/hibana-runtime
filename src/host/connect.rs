@@ -1,39 +1,14 @@
-use super::{EVFILT_WRITE, Io, descriptor};
-use core::{
-    ffi::{c_int, c_void},
-    future::poll_fn,
-    task::Poll,
+use super::{Io, descriptor};
+use core::{ffi::c_int, future::poll_fn, task::Poll};
+use libc::{
+    AF_INET, AF_INET6, EALREADY, EINPROGRESS, ENOTCONN, F_SETFD, FD_CLOEXEC, SO_ERROR, SOCK_STREAM,
+    SOL_SOCKET, connect, fcntl, getpeername, getsockopt, socket,
 };
 use std::{
     io,
     net::SocketAddr,
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
 };
-
-const AF_INET: u8 = 2;
-const AF_INET6: u8 = 30;
-const SOCK_STREAM: c_int = 1;
-const SOL_SOCKET: c_int = 0xffff;
-const SO_ERROR: c_int = 0x1007;
-const F_SETFD: c_int = 2;
-const FD_CLOEXEC: c_int = 1;
-const EINPROGRESS: c_int = 36;
-const EALREADY: c_int = 37;
-const ENOTCONN: c_int = 57;
-
-unsafe extern "C" {
-    fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
-    fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
-    fn connect(fd: c_int, address: *const c_void, length: u32) -> c_int;
-    fn getsockopt(
-        fd: c_int,
-        level: c_int,
-        option: c_int,
-        value: *mut c_void,
-        length: *mut u32,
-    ) -> c_int;
-    fn getpeername(fd: c_int, address: *mut c_void, length: *mut u32) -> c_int;
-}
 
 impl Io {
     /// Connect an owned TCP descriptor without blocking the host executor.
@@ -43,7 +18,7 @@ impl Io {
     /// The returned handle uses the same read/write operations as other I/O.
     pub async fn connect(address: SocketAddr) -> io::Result<Self> {
         // sockaddr_in and sockaddr_in6 are encoded in aligned caller storage.
-        // Darwin includes their byte length and family in the first two bytes.
+        // Platform bindings supply the address family and socket ABI constants.
         let mut storage = [0u32; 7];
         // SAFETY: all bytes of these initialized integers are writable; the
         // storage is suitably aligned for either socket address.
@@ -63,10 +38,15 @@ impl Io {
                 (AF_INET6, 28u8)
             }
         };
-        bytes[0] = length;
-        bytes[1] = family;
+        #[cfg(target_os = "macos")]
+        {
+            bytes[0] = length;
+            bytes[1] = family as u8;
+        }
+        #[cfg(target_os = "linux")]
+        bytes[..2].copy_from_slice(&(family as libc::sa_family_t).to_ne_bytes());
         // SAFETY: socket takes only integer arguments and returns a fresh fd.
-        let fd = unsafe { socket(c_int::from(family), SOCK_STREAM, 0) };
+        let fd = unsafe { socket(family, SOCK_STREAM, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -147,7 +127,7 @@ impl Io {
                 if error.raw_os_error() != Some(ENOTCONN) {
                     return Poll::Ready(Err(error));
                 }
-                return descriptor::wait(io.as_fd(), cx, &mut interest, EVFILT_WRITE);
+                return descriptor::wait(io.as_fd(), cx, &mut interest, true);
             }
         })
         .await?;
